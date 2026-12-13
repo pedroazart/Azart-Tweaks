@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-    Azart Tweaks v1.0 (PowerShell)
+    Azart Tweaks v1.1 (PowerShell)
     Otimizador de desempenho para jogos - Windows 10/11
 
     - Backup POR VALOR do registro (desfaz exatamente o que foi alterado,
@@ -10,14 +10,25 @@
     - Modo simulacao (dry-run), log em arquivo e contagem de erros reais
     - Selecao item a item do que sera aplicado
     - Desfazer por item (ou tudo) e medicao antes/depois (RAM, processos, servicos)
+    - NOVO v1.1: perfil automatico (le o hardware e escolhe as otimizacoes que combinam
+      com aquele PC) e mais ajustes de registro para jogos
 
     Dados em: %ProgramData%\AzartTweaks  (state.json, azart.log)
-    Execute pelo "Iniciar_Azart.bat" (ele cuida da politica de execucao).
+    Execute pelo "Iniciar_Azart.bat" (ele cuida da politica de execucao)
+    ou direto pelo PowerShell, sem baixar o .zip:
+      irm https://raw.githubusercontent.com/pedroazart/Azart-Tweaks/main/Azart_Tweaks.ps1 | iex
 #>
-param([string]$OriginalUser = $env:USERNAME)
+# Sem bloco param, para funcionar tambem quando rodado por "irm | iex".
+# O usuario original vem por argumento (-OriginalUser) ou pela variavel AZART_ORIGINAL_USER.
+$OriginalUser = $env:USERNAME
+if ($env:AZART_ORIGINAL_USER) { $OriginalUser = $env:AZART_ORIGINAL_USER }
+for ($i = 0; $i -lt (@($args).Count - 1); $i++) {
+    if ($args[$i] -eq '-OriginalUser') { $OriginalUser = [string]$args[$i + 1] }
+}
+$OnlineUrl = 'https://raw.githubusercontent.com/pedroazart/Azart-Tweaks/main/Azart_Tweaks.ps1'
 
 $ErrorActionPreference = 'Continue'
-$script:Version = '1.0'
+$script:Version = '1.1'
 
 # ============================================================
 #  Administrador
@@ -27,13 +38,20 @@ $isAdmin  = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.
 if (-not $isAdmin) {
     Write-Host 'Solicitando permissão de administrador...' -ForegroundColor Cyan
     try {
-        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-OriginalUser', ('"{0}"' -f $env:USERNAME))
+        if ($PSCommandPath) {
+            $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-OriginalUser', ('"{0}"' -f $env:USERNAME))
+        } else {
+            # Rodando por "irm | iex": nao existe arquivo local, entao a janela de administrador baixa o script de novo.
+            $who = $env:USERNAME -replace "'", "''"
+            $cmd = "`$env:AZART_ORIGINAL_USER='{0}'; iex ((irm '{1}' -UseBasicParsing).TrimStart([char]0xFEFF))" -f $who, $OnlineUrl
+            $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ('"{0}"' -f $cmd))
+        }
         Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList
     } catch {
         Write-Host 'Elevação cancelada.' -ForegroundColor Yellow
         Start-Sleep -Seconds 2
     }
-    exit
+    return
 }
 
 $Host.UI.RawUI.WindowTitle = "Azart Tweaks v$($script:Version)"
@@ -411,12 +429,32 @@ function Get-Context {
     if ($script:Ctx) { return $script:Ctx }
     $gpus  = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name })
     $names = ($gpus | ForEach-Object { $_.Name }) -join ';'
+
+    $cpus    = @(Get-CimInstance Win32_Processor)
+    $cpuName = [string](($cpus | Select-Object -First 1).Name)
+    $cores   = [int](($cpus | Measure-Object NumberOfCores -Sum).Sum)
+    $threads = [int](($cpus | Measure-Object NumberOfLogicalProcessors -Sum).Sum)
+    $ramGB   = 0
+    try { $ramGB = [int][math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) } catch { }
+
+    # Intel hibrido (nucleos P + E): 12a geracao em diante (ou Core Ultra) e threads != 2 x nucleos
+    $isIntel = [bool]($cpuName -match 'Intel')
+    $hybrid  = ($isIntel -and ($cpuName -match 'Core\(TM\)\s*Ultra|i[3579]-1[2-9]\d{2,3}') -and ($threads -ne (2 * $cores)))
+
     $script:Ctx = [pscustomobject]@{
         Laptop         = (Test-Laptop)
-        CpuName        = [string]((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)
+        CpuName        = $cpuName
+        Cores          = $cores
+        Threads        = $threads
+        RamGB          = $ramGB
+        IsIntel        = $isIntel
+        IntelHybrid    = [bool]$hybrid
+        X3D            = [bool]($cpuName -match 'X3D')
+        DualCcdX3D     = [bool]($cpuName -match 'Ryzen\s*9.*X3D')
         Gpus           = $gpus
         HasNvidia      = [bool]($names -match 'NVIDIA')
         HasAmdDiscrete = [bool]($names -match 'Radeon.*\b(RX|PRO|VII)\b')
+        Rtx40Plus      = [bool]($names -match 'RTX\s*[45]0\d{2}')
         DiskType       = (Get-SystemDiskType)
         Build          = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
     }
@@ -855,7 +893,15 @@ function Get-Tweaks {
            Action = {
                Set-RegValue 'HKCU\System\GameConfigStore' 'GameDVR_Enabled' 0
                Set-RegValue 'HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 0
+               Set-RegValue 'HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'HistoricalCaptureEnabled' 0
                Set-RegValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\GameDVR' 'AllowGameDVR' 0
+           } },
+
+        @{ Key = 'gamebar'; Name = 'Desativar pop-ups do Xbox Game Bar'; Default = $true
+           Note = 'Tira a dica de início de jogo e o atalho do botão Xbox do controle. O Modo de Jogo continua ligado.'
+           Action = {
+               Set-RegValue 'HKCU\Software\Microsoft\GameBar' 'ShowStartupPanel' 0
+               Set-RegValue 'HKCU\Software\Microsoft\GameBar' 'UseNexusForGameBarEnabled' 0
            } },
 
         @{ Key = 'fso'; Name = 'Desativar otimizações de tela cheia (global)'; Default = $false
@@ -863,6 +909,8 @@ function Get-Tweaks {
            Action = {
                Set-RegValue 'HKCU\System\GameConfigStore' 'GameDVR_FSEBehaviorMode' 2
                Set-RegValue 'HKCU\System\GameConfigStore' 'GameDVR_HonorUserFSEBehaviorMode' 1
+               Set-RegValue 'HKCU\System\GameConfigStore' 'GameDVR_DXGIHonorFSEWindowsCompatible' 1
+               Set-RegValue 'HKCU\System\GameConfigStore' 'GameDVR_EFSEFeatureFlags' 0
            } },
 
         @{ Key = 'hags'; Name = 'Agendamento de GPU acelerado por hardware (HAGS)'; Default = $false
@@ -879,6 +927,10 @@ function Get-Tweaks {
            Note = 'OPCIONAL: ajuda jogos DirectX 10/11 em janela ou sem borda (Configurações > Sistema > Tela > Elementos gráficos).'
            Action = { Set-WindowedGameOptimizations } },
 
+        @{ Key = 'mpo'; Name = 'Desativar MPO (Multiplane Overlay)'; Default = $false
+           Note = 'OPCIONAL: só para quem tem microtravamentos, tela piscando ou tela preta em jogos (NVIDIA/AMD). Nos demais PCs não traz ganho. Precisa reiniciar.'
+           Action = { Set-RegValue 'HKLM\SOFTWARE\Microsoft\Windows\Dwm' 'OverlayTestMode' 5 } },
+
         @{ Key = 'mmcss'; Name = 'Prioridade multimídia para jogos (MMCSS)'; Default = $true
            Note = 'Efeito pequeno (poucos jogos usam a tarefa "Games" do MMCSS), mas inofensivo e reversível.'
            Action = {
@@ -893,6 +945,21 @@ function Get-Tweaks {
         @{ Key = 'prisep'; Name = 'Separação de prioridade de CPU (Win32PrioritySeparation = 38)'; Default = $false
            Note = 'OPCIONAL: efeito praticamente nulo em testes e muda a divisão de CPU entre 1º e 2º plano (OBS e Discord podem sofrer).'
            Action = { Set-RegValue 'HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl' 'Win32PrioritySeparation' 38 } },
+
+        @{ Key = 'powerthrottle'; Name = 'Desativar Power Throttling'; Default = $false
+           Note = 'Impede o Windows de reduzir o clock de apps em segundo plano (OBS, Discord). Em notebook aumenta consumo e calor; o perfil automático só marca em desktop.'
+           Action = { Set-RegValue 'HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling' 'PowerThrottlingOff' 1 } },
+
+        @{ Key = 'pagingexec'; Name = 'Manter o núcleo do Windows na RAM (DisablePagingExecutive)'; Default = $false
+           Note = 'Só vale com RAM de sobra (16 GB ou mais): evita que drivers e o kernel sejam paginados para o disco. Efeito pequeno.'
+           Action = { Set-RegValue 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' 'DisablePagingExecutive' 1 } },
+
+        @{ Key = 'timerres'; Name = 'Resolução de timer global (Windows 11)'; Default = $false
+           Note = 'OPCIONAL: restaura o comportamento antigo do timer (um programa que pede 1 ms vale para o sistema todo). Pode ajudar o frametime em alguns jogos, mas aumenta o consumo; teste antes de manter.'
+           Action = {
+               if ((Get-Context).Build -lt 22000) { Say '          Requer Windows 11: não alterado.' 'Yellow'; return }
+               Set-RegValue 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel' 'GlobalTimerResolutionRequests' 1
+           } },
 
         @{ Key = 'mouse'; Name = 'Desativar aceleração do mouse'; Default = $true
            Note = 'Vale após sair e entrar na sessão (ou reiniciar).'
@@ -909,6 +976,23 @@ function Get-Tweaks {
         @{ Key = 'transparency'; Name = 'Desativar efeito de transparência'; Default = $false
            Note = 'OPCIONAL: é só visual e o ganho é pequeno; muda a aparência do Windows.'
            Action = { Set-RegValue 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'EnableTransparency' 0 } },
+
+        @{ Key = 'nettcp'; Name = 'Rede: reduzir latência TCP (TcpAckFrequency / TCPNoDelay)'; Default = $false
+           Note = 'OPCIONAL: só afeta jogos que usam TCP (a maioria usa UDP, sem efeito). Aplicado nos adaptadores de rede físicos ativos.'
+           Action = {
+               $base  = 'HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces'
+               $guids = @()
+               try { $guids = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { $_.InterfaceGuid }) } catch { }
+               if ($guids.Count -eq 0) { Say '          Nenhum adaptador de rede físico ativo encontrado: não alterado.' 'Yellow'; return }
+               foreach ($g in $guids) {
+                   Set-RegValue ($base + '\' + $g) 'TcpAckFrequency' 1
+                   Set-RegValue ($base + '\' + $g) 'TCPNoDelay' 1
+               }
+           } },
+
+        @{ Key = 'notif'; Name = 'Silenciar notificações do Windows (pop-ups)'; Default = $false
+           Note = 'OPCIONAL: evita pop-ups no meio do jogo. Você deixa de ver avisos do Windows e de apps da Loja.'
+           Action = { Set-RegValue 'HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications' 'ToastEnabled' 0 } },
 
         @{ Key = 'temp'; Name = 'Limpar temporários (> 2 dias) e cache DNS'; Default = $true; Note = ''
            Action = { Clear-TempFiles } },
@@ -956,6 +1040,91 @@ function Get-Tweaks {
     return $tweaks
 }
 
+# ------------------------------------------------------------
+#  Perfil automatico: escolhe as otimizacoes que combinam com ESTE PC
+# ------------------------------------------------------------
+function Get-AutoProfile {
+    $ctx = Get-Context
+    $sel = @{}
+    foreach ($t in (Get-Tweaks)) { $sel[[string]$t.Key] = [bool]$t.Default }
+    $notes = New-Object System.Collections.ArrayList
+
+    # --- Energia / CPU ---
+    if ($ctx.Laptop) {
+        $sel['power'] = $false
+        $sel['powerthrottle'] = $false
+        [void]$notes.Add('Notebook: plano Desempenho Máximo e Power Throttling não selecionados (preserva bateria e temperatura).')
+    } else {
+        $sel['powerthrottle'] = $true
+        [void]$notes.Add('Desktop: Power Throttling desativado (o Windows não limita o clock de OBS, Discord e afins).')
+    }
+    if ($ctx.X3D) {
+        $sel['power'] = $false
+        [void]$notes.Add('Ryzen X3D: plano Equilibrado + driver de chipset da AMD costuma render igual com menos calor; Desempenho Máximo não selecionado.')
+        if ($ctx.DualCcdX3D) {
+            $sel['gamedvr'] = $false
+            $sel['gamebar'] = $false
+            [void]$notes.Add('Ryzen 9 X3D (2 CCDs): Modo de Jogo e Xbox Game Bar ficam intactos, pois a AMD usa o Game Bar para escolher os núcleos com 3D V-Cache.')
+        }
+    }
+    if ($ctx.IntelHybrid) {
+        if ($ctx.Build -lt 22000) {
+            [void]$notes.Add('Intel híbrido (núcleos P+E) no Windows 10: o agendador funciona melhor no Windows 11; considere atualizar.')
+        } else {
+            [void]$notes.Add('Intel híbrido (núcleos P+E): o Windows 11 já distribui bem os núcleos; Modo de Jogo mantido ligado.')
+        }
+    }
+
+    # --- Memoria ---
+    if ($ctx.RamGB -ge 16) {
+        $sel['pagingexec'] = $true
+        [void]$notes.Add(('RAM de {0} GB: núcleo do Windows mantido na RAM (DisablePagingExecutive).' -f $ctx.RamGB))
+    } elseif ($ctx.RamGB -gt 8) {
+        [void]$notes.Add(('RAM de {0} GB: DisablePagingExecutive não é aplicado (precisa de folga de memória).' -f $ctx.RamGB))
+    } elseif ($ctx.RamGB -gt 0) {
+        $sel['bgapps'] = $true
+        $sel['transparency'] = $true
+        [void]$notes.Add(('Pouca RAM ({0} GB): apps em segundo plano da Loja e transparência desativados para liberar memória.' -f $ctx.RamGB))
+    }
+
+    # --- GPU ---
+    if (-not ($ctx.HasNvidia -or $ctx.HasAmdDiscrete)) {
+        $sel['transparency'] = $true
+        [void]$notes.Add('Sem GPU dedicada: efeito de transparência desativado (alivia a GPU integrada).')
+    }
+    if ($ctx.Rtx40Plus -and (Test-HagsSupported)) {
+        $sel['hags'] = $true
+        [void]$notes.Add('RTX série 40/50: HAGS ativado (necessário para o Frame Generation do DLSS).')
+    } elseif (Test-HagsSupported) {
+        [void]$notes.Add('HAGS não selecionado: o resultado varia de PC para PC; teste manualmente se quiser.')
+    }
+
+    # --- Windows ---
+    if ($ctx.Build -ge 22621) {
+        $sel['swapeffect'] = $true
+        [void]$notes.Add('Windows 11 22H2+: otimizações para jogos em janela ativadas (DirectX 10/11 em janela ou sem borda).')
+    }
+
+    # --- Disco ---
+    if ($ctx.DiskType -eq 'HDD') {
+        $sel['trim'] = $false
+        [void]$notes.Add('C: é HDD: SysMain mantido ligado (ajuda em HDD) e TRIM ignorado. Instale os jogos em SSD se puder.')
+    }
+
+    return [pscustomobject]@{ Selected = $sel; Notes = @($notes) }
+}
+
+function Show-AutoProfile {
+    $p = Get-AutoProfile
+    Say '  [ PERFIL RECOMENDADO PARA ESTE PC ]' 'Cyan'
+    Say ''
+    foreach ($t in (Get-Tweaks)) {
+        if ($p.Selected[[string]$t.Key]) { Say ('   [x] {0}' -f $t.Name) 'White' }
+    }
+    Say ''
+    foreach ($n in $p.Notes) { Say ('   - ' + $n) 'Gray' }
+}
+
 # Executa UMA otimizacao pelo codigo da lista (usado pelos atalhos do menu: mesmo codigo, mesmo backup).
 function Invoke-SingleTweak {
     param([string]$Key)
@@ -972,10 +1141,17 @@ function Invoke-SingleTweak {
 #  Fluxos do menu
 # ============================================================
 function Invoke-Optimize {
+    param([switch]$Auto)
     $null = Get-Context
     $tweaks = Get-Tweaks
     $sel = @{}
     foreach ($t in $tweaks) { $sel[[int]$t.Id] = [bool]$t.Default }
+    $profNotes = $null
+    if ($Auto) {
+        $prof = Get-AutoProfile
+        foreach ($t in $tweaks) { $sel[[int]$t.Id] = [bool]$prof.Selected[[string]$t.Key] }
+        $profNotes = $prof.Notes
+    }
 
     while ($true) {
         Show-Banner
@@ -986,16 +1162,27 @@ function Invoke-Optimize {
             Write-Host ('  {0} {1,2}  {2}' -f $mark, $t.Id, $t.Name) -ForegroundColor $col
             if ($t.Note) { Write-Host ('            ' + $t.Note) -ForegroundColor DarkGray }
         }
+        if ($profNotes) {
+            Write-Host ''
+            Write-Host '  Perfil para este PC (escolhas automáticas):' -ForegroundColor Cyan
+            foreach ($n in $profNotes) { Write-Host ('   - ' + $n) -ForegroundColor Gray }
+        }
         Write-Host ''
         Write-Host '  Digite números para marcar/desmarcar (ex: 5 12)' -ForegroundColor Gray
-        Write-Host '  A = recomendados | T = todos | N = nenhum | Enter = APLICAR | V = voltar' -ForegroundColor Gray
+        Write-Host '  P = perfil do meu PC | A = recomendados | T = todos | N = nenhum | Enter = APLICAR | V = voltar' -ForegroundColor Gray
         $in = (Read-Host '  >').Trim().ToUpper()
 
         if ($in -eq 'V') { return }
         if ($in -eq '')  { break }
-        if ($in -eq 'A') { foreach ($t in $tweaks) { $sel[[int]$t.Id] = [bool]$t.Default }; continue }
-        if ($in -eq 'T') { foreach ($t in $tweaks) { $sel[[int]$t.Id] = $true }; continue }
-        if ($in -eq 'N') { foreach ($t in $tweaks) { $sel[[int]$t.Id] = $false }; continue }
+        if ($in -eq 'P') {
+            $prof = Get-AutoProfile
+            foreach ($t in $tweaks) { $sel[[int]$t.Id] = [bool]$prof.Selected[[string]$t.Key] }
+            $profNotes = $prof.Notes
+            continue
+        }
+        if ($in -eq 'A') { foreach ($t in $tweaks) { $sel[[int]$t.Id] = [bool]$t.Default }; $profNotes = $null; continue }
+        if ($in -eq 'T') { foreach ($t in $tweaks) { $sel[[int]$t.Id] = $true }; $profNotes = $null; continue }
+        if ($in -eq 'N') { foreach ($t in $tweaks) { $sel[[int]$t.Id] = $false }; $profNotes = $null; continue }
         foreach ($tok in ($in -split '[,\s]+')) {
             if ($tok -match '^\d+$') {
                 $n = [int]$tok
@@ -1260,6 +1447,7 @@ while ($true) {
     }
     Write-Host '  [1] Verificar componentes do PC'
     Write-Host '  [2] OTIMIZAR (escolher itens)'
+    Write-Host '  [A] OTIMIZAR AUTOMATICAMENTE (perfil do meu PC)'
     Write-Host '  [3] Fechar apps pesados em segundo plano'
     Write-Host '  [4] Desativar telemetria e serviços de diagnóstico'
     Write-Host '  [5] Programas de inicialização (somente leitura)'
@@ -1273,10 +1461,18 @@ while ($true) {
 
     switch ($op) {
         '1' {
-            Show-Banner; Show-Scan; Write-Host ''; Wait-Enter
+            Show-Banner; Show-Scan; Write-Host ''
+            Show-AutoProfile; Write-Host ''
+            if (Confirm-YN 'Abrir a tela de otimização já com esse perfil (você revisa antes de aplicar)?' $true) {
+                Invoke-Optimize -Auto; Write-Host ''
+            }
+            Wait-Enter
         }
         '2' {
             Invoke-Optimize; Write-Host ''; Wait-Enter
+        }
+        'A' {
+            Invoke-Optimize -Auto; Write-Host ''; Wait-Enter
         }
         '3' {
             Show-Banner
@@ -1343,7 +1539,7 @@ while ($true) {
             if (Test-Path -LiteralPath $LogFile) { Start-Process notepad.exe -ArgumentList ('"{0}"' -f $LogFile) }
             else { Say '  Ainda não há log.' 'Yellow'; Start-Sleep -Seconds 1 }
         }
-        '0' { exit }
+        '0' { return }
         default { }
     }
 }
